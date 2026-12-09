@@ -21,9 +21,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # Constants & Ground-Truth Metadata
@@ -71,6 +72,7 @@ FORBIDDEN_PREBUILT_EXTS: Set[str] = {
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 LAKE_PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]\s*(.*)")
 LAKE_BUILT_MODULE_RE = re.compile(r"^Built\s+([A-Za-z0-9_.]+)(?:\s|$)")
+LEAN_IMPORT_RE = re.compile(r"^(?:public\s+|meta\s+|private\s+)*import\s+(?:all\s+)?([A-Za-z0-9_.]+)")
 CACHE_PROGRESS_RE = re.compile(
     r"(?:Downloading|Downloaded|Decompressing|Decompressed|Fetched|Unpacking)[^\d]*(\d+)\s*/\s*(\d+)",
     re.IGNORECASE,
@@ -113,6 +115,19 @@ def format_bytes(num_bytes: float) -> str:
     return f"{val:.1f} TiB"
 
 
+def format_rate(rate: Optional[float], unit: str) -> str:
+    if rate is None:
+        return f"-- {unit}/s"
+    if rate <= 0.0:
+        return f"0.00 {unit}/s"
+    if rate >= 1.0:
+        return f"{rate:.2f} {unit}/s"
+    per_min = rate * 60.0
+    if per_min >= 1.0:
+        return f"{per_min:.1f} {unit}/min"
+    return f"{rate * 3600.0:.1f} {unit}/hr"
+
+
 class EtaEstimator:
     """
     Smoothed throughput and ETA estimator.
@@ -120,24 +135,43 @@ class EtaEstimator:
     Supports excluding an initial baseline (e.g. already-cached Lake modules
     replayed instantly at startup) so ETA accurately reflects newly compiled
     work in the current session.
+
+    When `window_seconds` is set, uses a rolling time window blended with the
+    overall session rate (and optional warmup thresholds) instead of a short-term
+    EWMA, preventing multi-worker completion bursts from producing artificially
+    tiny ETAs during multi-day builds.
     """
 
-    def __init__(self, alpha: float = 0.20, min_sample_dt: float = 0.5) -> None:
+    def __init__(
+        self,
+        alpha: float = 0.20,
+        min_sample_dt: float = 0.5,
+        window_seconds: Optional[float] = None,
+        min_warmup_items: int = 0,
+        min_warmup_seconds: float = 0.0,
+    ) -> None:
         self.alpha = alpha
         self.min_sample_dt = min_sample_dt
+        self.window_seconds = window_seconds
+        self.min_warmup_items = max(0, int(min_warmup_items))
+        self.min_warmup_seconds = max(0.0, float(min_warmup_seconds))
         self.start_time = time.monotonic()
         self.work_start_time: Optional[float] = None
         self.baseline = 0.0
         self.last_value = 0.0
         self.last_time = self.start_time
         self.ewma_rate: Optional[float] = None
+        self._samples: Deque[Tuple[float, float]] = deque()
 
-    def set_baseline(self, baseline: float) -> None:
-        now = time.monotonic()
+    def set_baseline(self, baseline: float, now: Optional[float] = None) -> None:
+        if now is None:
+            now = time.monotonic()
         self.baseline = max(self.baseline, float(baseline))
         self.last_value = max(self.last_value, self.baseline)
         self.last_time = now
         self.work_start_time = now
+        self._samples.clear()
+        self._samples.append((now, self.baseline))
 
     def update(self, current: float, now: Optional[float] = None) -> None:
         if now is None:
@@ -147,6 +181,19 @@ class EtaEstimator:
             self.work_start_time = now
             self.last_time = now
             self.last_value = current
+            self._samples.clear()
+            self._samples.append((now, current))
+            return
+
+        if self.window_seconds is not None:
+            if not self._samples or current > self._samples[-1][1]:
+                self._samples.append((now, current))
+            cutoff = now - self.window_seconds
+            while len(self._samples) > 2 and self._samples[1][0] <= cutoff:
+                self._samples.popleft()
+            if current > self.last_value:
+                self.last_value = current
+                self.last_time = now
             return
 
         delta_val = current - self.last_value
@@ -170,9 +217,28 @@ class EtaEstimator:
             now = time.monotonic()
         work_done = max(0.0, float(current) - self.baseline)
         if work_done <= 0:
-            return self.ewma_rate
+            return None if self.window_seconds is not None else self.ewma_rate
         base_t = self.work_start_time if self.work_start_time is not None else self.start_time
         work_elapsed = max(0.001, now - base_t)
+
+        if self.window_seconds is not None:
+            warmed_up = (
+                (work_done >= self.min_warmup_items and work_elapsed >= max(1.0, self.min_warmup_seconds * 0.25))
+                or (work_done >= 2 and work_elapsed >= self.min_warmup_seconds)
+            )
+            if not warmed_up:
+                return None
+
+            overall_rate = work_done / work_elapsed
+            if len(self._samples) >= 2:
+                old_t, old_val = self._samples[0]
+                win_dt = now - old_t
+                win_dv = float(current) - old_val
+                if win_dv > 0 and win_dt >= max(1.0, self.min_warmup_seconds):
+                    window_rate = win_dv / win_dt
+                    return 0.5 * overall_rate + 0.5 * window_rate
+            return overall_rate
+
         overall_rate = work_done / work_elapsed
         if self.ewma_rate is None:
             return overall_rate
@@ -202,6 +268,7 @@ class ProgressBar:
         is_bytes: bool = False,
         stream=None,
         log_interval_sec: float = 15.0,
+        estimator: Optional[EtaEstimator] = None,
     ) -> None:
         self.label = label
         self.total = float(total)
@@ -210,7 +277,7 @@ class ProgressBar:
         self.stream = stream if stream is not None else sys.stdout
         self.is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
         self.log_interval_sec = log_interval_sec
-        self.estimator = EtaEstimator()
+        self.estimator = estimator if estimator is not None else EtaEstimator()
         self.current = 0.0
         self.detail = ""
         self._last_render = 0.0
@@ -263,7 +330,7 @@ class ProgressBar:
         else:
             count_str = f"{int(self.current):,}/{int(self.total):,} {self.unit}"
             r = self.estimator.rate(self.current, now=now)
-            rate_str = f"{r:.2f} {self.unit}/s" if r is not None else f"-- {self.unit}/s"
+            rate_str = format_rate(r, self.unit)
 
         elapsed_str = format_duration(self.estimator.elapsed(now=now))
         eta_str = format_duration(self.estimator.eta(self.current, self.total, now=now))
@@ -714,6 +781,174 @@ def backup_existing_log(log_path: Path) -> Optional[Path]:
 
     log_path.rename(candidate)
     return candidate
+
+
+def extract_lean_imports(path: Path) -> List[str]:
+    """
+    Read only the top-of-file import header of a `.lean` module and return all
+    imported module names. Stops immediately at the first non-import code line.
+    """
+    imports: List[str] = []
+    block_depth = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for raw in fh:
+                s = raw.strip()
+                if block_depth > 0:
+                    block_depth += s.count("/-") - s.count("-/")
+                    if block_depth < 0:
+                        block_depth = 0
+                    continue
+                if not s or s.startswith("--"):
+                    continue
+                if s.startswith("/-"):
+                    block_depth += s.count("/-") - s.count("-/")
+                    if block_depth < 0:
+                        block_depth = 0
+                    continue
+                if s in ("prelude", "module"):
+                    continue
+                m = LEAN_IMPORT_RE.match(s)
+                if m:
+                    imports.append(m.group(1))
+                else:
+                    break
+    except OSError:
+        return []
+    return imports
+
+
+def _rel_lean_to_module(rel_path: Path) -> str:
+    return ".".join(rel_path.with_suffix("").parts)
+
+
+def discover_target_modules(
+    lean_dir: Path,
+    all_targets: bool = False,
+    expected_lean_files: Optional[int] = None,
+    cache_path: Optional[Path] = None,
+    roots: Sequence[str] = ("Main", "Statements"),
+    show_progress: bool = False,
+) -> Set[str]:
+    """
+    Determine the exact set of local `.lean` modules to be compiled so progress
+    and ETA use the true denominator instead of Lake's lazy job queue counter.
+
+    For `all_targets=False`, computes the transitive local import closure of
+    `roots` in sequential directory order and caches it to `.main-modules.json`.
+    """
+    src_dir = lean_dir / "src"
+    if not src_dir.is_dir():
+        return set()
+
+    if all_targets:
+        modules: Set[str] = set()
+        for root, _, files in os.walk(str(src_dir)):
+            rel_dir = Path(root).relative_to(src_dir)
+            for fname in files:
+                if fname.endswith(".lean"):
+                    modules.add(_rel_lean_to_module(rel_dir / fname))
+        return modules
+
+    if cache_path is None:
+        cache_path = lean_dir.parent / ".main-modules.json"
+
+    root_list = list(roots)
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            cached_mods = cached.get("modules")
+            if (
+                isinstance(cached_mods, list)
+                and cached.get("version") == 1
+                and cached.get("roots") == root_list
+                and (
+                    expected_lean_files is None
+                    or cached.get("lean_file_count") == expected_lean_files
+                )
+            ):
+                return set(str(m) for m in cached_mods)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    # Sequential directory-order scan (optimal on spinning HDDs; avoids random seeks)
+    lean_paths: List[Tuple[str, Path]] = []
+    for root, _, files in os.walk(str(src_dir)):
+        rel_dir = Path(root).relative_to(src_dir)
+        for fname in files:
+            if fname.endswith(".lean"):
+                p = Path(root) / fname
+                lean_paths.append((_rel_lean_to_module(rel_dir / fname), p))
+
+    scan_bar: Optional[ProgressBar] = None
+    if show_progress and lean_paths:
+        scan_bar = ProgressBar(
+            label="[Stage 5/7] Indexing imports",
+            total=len(lean_paths),
+            unit="files",
+        )
+
+    imports_by_module: Dict[str, List[str]] = {}
+    for idx, (mod_name, path) in enumerate(lean_paths, start=1):
+        imports_by_module[mod_name] = extract_lean_imports(path)
+        if scan_bar is not None and (idx % 200 == 0 or idx == len(lean_paths)):
+            scan_bar.update(idx, detail=mod_name)
+
+    if scan_bar is not None:
+        scan_bar.finish("indexed")
+
+    # BFS over local modules reachable from roots
+    closure: Set[str] = set()
+    queue: Deque[str] = deque(r for r in root_list if r in imports_by_module)
+    while queue:
+        mod = queue.popleft()
+        if mod in closure:
+            continue
+        closure.add(mod)
+        for dep in imports_by_module.get(mod, ()):
+            if dep in imports_by_module and dep not in closure:
+                queue.append(dep)
+
+    # Persist cache atomically so restarts load the exact closure instantaneously
+    try:
+        payload = {
+            "version": 1,
+            "lean_file_count": len(lean_paths),
+            "roots": root_list,
+            "modules": sorted(closure),
+        }
+        tmp_cache = cache_path.with_suffix(".json.tmp")
+        tmp_cache.write_text(json.dumps(payload), encoding="utf-8")
+        tmp_cache.replace(cache_path)
+    except OSError:
+        pass
+
+    return closure
+
+
+def find_built_modules(
+    lean_dir: Path,
+    target_modules: Optional[Set[str]] = None,
+) -> Set[str]:
+    """
+    Walk `.lake/build/lib/lean` sequentially and return local modules that
+    already have a `.trace` file (intersected with `target_modules` if given).
+    """
+    lib_dir = lean_dir / ".lake" / "build" / "lib" / "lean"
+    if not lib_dir.is_dir():
+        return set()
+
+    built: Set[str] = set()
+    suffix = ".trace"
+    for root, _, files in os.walk(str(lib_dir)):
+        rel_dir = Path(root).relative_to(lib_dir)
+        for fname in files:
+            if not fname.endswith(suffix):
+                continue
+            mod = _rel_lean_to_module(rel_dir / fname)
+            if target_modules is None or mod in target_modules:
+                built.add(mod)
+    return built
 
 
 def parse_print_axioms(
@@ -1235,6 +1470,7 @@ def stage_lake_build(
     ionice_prefix: Sequence[str],
     jobs: int,
     all_targets: bool,
+    expected_lean_files: Optional[int] = None,
 ) -> Tuple[bool, str, Dict[str, object]]:
     target_args = [] if all_targets else ["Main"]
     target_desc = "all default targets" if all_targets else "Main (RH + GRH transitive closure)"
@@ -1262,12 +1498,47 @@ def stage_lake_build(
             f"({format_bytes(pruned_setup_bytes)} freed)."
         )
 
+    target_modules = discover_target_modules(
+        lean_dir,
+        all_targets=all_targets,
+        expected_lean_files=expected_lean_files,
+        show_progress=True,
+    )
+    completed_modules = find_built_modules(lean_dir, target_modules) if target_modules else set()
+    initial_built_count = len(completed_modules)
+    use_module_progress = len(target_modules) > 0
+
+    if use_module_progress:
+        remaining_init = len(target_modules) - initial_built_count
+        pct_init = 100.0 * initial_built_count / len(target_modules)
+        print(
+            f"[Stage 5/7] Target scope: {len(target_modules):,} local modules "
+            f"({initial_built_count:,} already built [{pct_init:.1f}%], "
+            f"{remaining_init:,} remaining)."
+        )
+
     print(f"[Stage 5/7] Compiling {target_desc} with LEAN_NUM_THREADS={jobs}, nice={nice_level} ...")
 
     bar: Optional[ProgressBar] = None
-    spinner = Spinner("[Stage 5/7] Planning Lean build graph")
-    spinner.start()
+    spinner: Optional[Spinner] = None
+    if use_module_progress:
+        bar = ProgressBar(
+            label="[Stage 5/7] Lean verify",
+            total=len(target_modules),
+            unit="mods",
+            estimator=EtaEstimator(
+                window_seconds=1800.0,
+                min_warmup_items=5,
+                min_warmup_seconds=60.0,
+            ),
+        )
+        bar.set_baseline(initial_built_count)
+        bar.update(initial_built_count, detail="planning / replaying cache...", force=True)
+    else:
+        spinner = Spinner("[Stage 5/7] Planning Lean build graph")
+        spinner.start()
 
+    src_dir = lean_dir / "src"
     max_done = 0
     total_jobs = 0
     compiled_count = 0
@@ -1310,34 +1581,75 @@ def stage_lake_build(
                 done = parsed["done"]
                 total = parsed["total"]
                 if isinstance(done, int) and isinstance(total, int) and total > 0:
-                    if bar is None:
-                        spinner.finish(f"{total:,} build jobs")
-                        bar = ProgressBar(
-                            label="[Stage 5/7] Lean verify",
-                            total=total,
-                            unit="jobs",
-                        )
                     total_jobs = max(total_jobs, total)
-                    bar.set_total(total_jobs)
-
-                    if parsed["is_cache_hit"]:
-                        cached_count += 1
-                        if not first_compile_seen:
-                            bar.set_baseline(done)
-                    elif parsed["is_compiled"]:
-                        if not first_compile_seen:
-                            first_compile_seen = True
-                            bar.set_baseline(max(0, done - 1))
-                        compiled_count += 1
-
                     max_done = max(max_done, done)
-                    detail = str(parsed["text"])
-                    if len(detail) > 48:
-                        detail = detail[:45] + "..."
-                    bar.update(max_done, detail=detail)
+
+                    if use_module_progress:
+                        assert bar is not None
+                        if parsed["is_cache_hit"]:
+                            cached_count += 1
+                            if not first_compile_seen:
+                                bar.set_baseline(len(completed_modules))
+                                bar.update(
+                                    len(completed_modules),
+                                    detail=f"replaying cache ({cached_count:,} hits)",
+                                )
+                        elif parsed["is_compiled"]:
+                            compiled_count += 1
+                            is_local = False
+                            if isinstance(built_module, str):
+                                if built_module in target_modules:
+                                    is_local = True
+                                else:
+                                    cand = src_dir / Path(*built_module.split(".")).with_suffix(".lean")
+                                    if cand.is_file():
+                                        target_modules.add(built_module)
+                                        bar.set_total(len(target_modules))
+                                        is_local = True
+                                if is_local:
+                                    completed_modules.add(built_module)
+                            if not first_compile_seen:
+                                first_compile_seen = True
+                                # Anchor timing at completion of the first compiled module
+                                # so startup replay delay and module #1 latency never bias ETA.
+                                bar.set_baseline(len(completed_modules))
+                            detail = str(parsed["text"])
+                            if len(detail) > 48:
+                                detail = detail[:45] + "..."
+                            bar.update(len(completed_modules), detail=detail)
+                    else:
+                        if bar is None:
+                            if spinner is not None:
+                                spinner.finish(f"{total:,} build jobs")
+                            bar = ProgressBar(
+                                label="[Stage 5/7] Lean verify",
+                                total=total,
+                                unit="jobs",
+                                estimator=EtaEstimator(
+                                    window_seconds=1800.0,
+                                    min_warmup_items=5,
+                                    min_warmup_seconds=60.0,
+                                ),
+                            )
+                        bar.set_total(total_jobs)
+
+                        if parsed["is_cache_hit"]:
+                            cached_count += 1
+                            if not first_compile_seen:
+                                bar.set_baseline(done)
+                        elif parsed["is_compiled"]:
+                            if not first_compile_seen:
+                                first_compile_seen = True
+                                bar.set_baseline(done)
+                            compiled_count += 1
+
+                        detail = str(parsed["text"])
+                        if len(detail) > 48:
+                            detail = detail[:45] + "..."
+                        bar.update(max_done, detail=detail)
                 else:
                     raw_clean = str(parsed["raw"])
-                    if raw_clean and bar is None:
+                    if raw_clean and bar is None and spinner is not None:
                         spinner.set_detail(raw_clean)
             rc = proc.wait()
         except KeyboardInterrupt:
@@ -1354,14 +1666,19 @@ def stage_lake_build(
 
     elapsed = time.monotonic() - start_t
     if bar is not None:
-        if rc == 0 and total_jobs > 0:
-            bar.update(total_jobs, detail="complete", force=True)
+        if rc == 0:
+            final_val = len(target_modules) if use_module_progress else total_jobs
+            if final_val > 0:
+                bar.update(final_val, detail="complete", force=True)
         bar.finish("complete" if rc == 0 else f"FAILED (exit {rc})")
-    else:
+    elif spinner is not None:
         spinner.finish("complete" if rc == 0 else f"FAILED (exit {rc})")
 
     stats = {
         "exit_code": rc,
+        "target_modules": len(target_modules),
+        "initial_built_modules": initial_built_count,
+        "completed_modules": len(completed_modules),
         "total_jobs": total_jobs,
         "completed_jobs": max_done,
         "compiled_this_run": compiled_count,
@@ -1384,9 +1701,14 @@ def stage_lake_build(
             stats,
         )
 
+    summary_total = (
+        f"{len(target_modules):,} modules"
+        if use_module_progress
+        else f"{total_jobs:,} jobs"
+    )
     return (
         True,
-        f"lake build succeeded ({total_jobs:,} jobs, {compiled_count:,} compiled, "
+        f"lake build succeeded ({summary_total}, {compiled_count:,} compiled, "
         f"{cached_count:,} cached) in {format_duration(elapsed)}",
         stats,
     )
@@ -1757,6 +2079,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise SystemExit(1)
 
         # Stage 5: Proof compilation (`lake build`)
+        lean_file_count = extract_stats.get("lean_file_count")
         ok, detail, build_stats = stage_lake_build(
             lean_dir=lean_dir,
             logs_dir=logs_dir,
@@ -1764,6 +2087,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ionice_prefix=ionice_prefix,
             jobs=jobs,
             all_targets=args.all_targets,
+            expected_lean_files=int(lean_file_count) if isinstance(lean_file_count, int) else None,
         )
         gates.append({"name": "5. Lean proof build", "status": "PASS" if ok else "FAIL", "detail": detail})
         if not ok:

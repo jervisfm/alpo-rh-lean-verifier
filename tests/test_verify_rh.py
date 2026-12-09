@@ -276,5 +276,81 @@ class TestSetupJsonPruningAndLogBackup(unittest.TestCase):
             self.assertEqual(second_backup.read_text(encoding="utf-8"), "second run\n")
 
 
+class TestModuleDiscoveryAndWindowEta(unittest.TestCase):
+    def test_format_rate_scales_units(self) -> None:
+        self.assertEqual(v.format_rate(None, "mods"), "-- mods/s")
+        self.assertEqual(v.format_rate(2.5, "mods"), "2.50 mods/s")
+        self.assertEqual(v.format_rate(3.5 / 60.0, "mods"), "3.5 mods/min")
+        self.assertEqual(v.format_rate(12.0 / 3600.0, "mods"), "12.0 mods/hr")
+
+    def test_window_eta_warmup_and_burst_resistance(self) -> None:
+        est = v.EtaEstimator(window_seconds=1800.0, min_warmup_items=5, min_warmup_seconds=60.0)
+        t0 = 1000.0
+        est.set_baseline(1000.0, now=t0)
+
+        # Too few items & too little time -> no premature ETA
+        est.update(1001.0, now=t0 + 5.0)
+        self.assertIsNone(est.eta(1001.0, 2000.0, now=t0 + 5.0))
+
+        # Steady 1 module every 20s for 10 minutes (30 modules)
+        for i in range(1, 31):
+            est.update(1000.0 + i, now=t0 + i * 20.0)
+
+        # Sudden burst: 4 workers finish within 0.5s
+        t_burst = t0 + 600.5
+        est.update(1034.0, now=t_burst)
+        eta = est.eta(1034.0, 2034.0, now=t_burst)
+        self.assertIsNotNone(eta)
+        assert eta is not None
+        # 1000 remaining at ~34/600.5 (~0.0566/s) -> ~17,660s (NOT collapsed to ~125s!)
+        self.assertGreater(eta, 15000.0)
+        self.assertLess(eta, 20000.0)
+
+    def test_extract_lean_imports_and_transitive_closure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lean_dir = root / "lean"
+            src = lean_dir / "src"
+            (src / "Sub").mkdir(parents=True)
+
+            (src / "Main.lean").write_text(
+                "-- header comment\n"
+                "/- block\n   comment -/\n"
+                "import Statements\n"
+                "public import Sub.Used\n"
+                "\n"
+                "theorem t : True := trivial\n"
+                "import Sub.IgnoredAfterBody\n",
+                encoding="utf-8",
+            )
+            (src / "Statements.lean").write_text("import Mathlib\ndef S := True\n", encoding="utf-8")
+            (src / "Sub" / "Used.lean").write_text("import Sub.Leaf\n", encoding="utf-8")
+            (src / "Sub" / "Leaf.lean").write_text("def x := 1\n", encoding="utf-8")
+            (src / "Sub" / "Unused.lean").write_text("def y := 2\n", encoding="utf-8")
+
+            cache_path = root / ".main-modules.json"
+            mods = v.discover_target_modules(lean_dir, all_targets=False, cache_path=cache_path)
+            self.assertEqual(mods, {"Main", "Statements", "Sub.Used", "Sub.Leaf"})
+            self.assertTrue(cache_path.is_file())
+
+            # Cached reload matches
+            mods_cached = v.discover_target_modules(
+                lean_dir, all_targets=False, expected_lean_files=5, cache_path=cache_path
+            )
+            self.assertEqual(mods_cached, mods)
+
+            # all_targets includes Unused too
+            all_mods = v.discover_target_modules(lean_dir, all_targets=True)
+            self.assertEqual(all_mods, {"Main", "Statements", "Sub.Used", "Sub.Leaf", "Sub.Unused"})
+
+            # find_built_modules intersects .trace files with target_modules
+            trace_dir = lean_dir / ".lake/build/lib/lean/Sub"
+            trace_dir.mkdir(parents=True)
+            (trace_dir / "Leaf.trace").write_text("{}", encoding="utf-8")
+            (trace_dir / "Unused.trace").write_text("{}", encoding="utf-8")
+            built = v.find_built_modules(lean_dir, mods)
+            self.assertEqual(built, {"Sub.Leaf"})
+
+
 if __name__ == "__main__":
     unittest.main()
