@@ -40,7 +40,8 @@ The script runs **7 sequential verification gates** and prints a final **`VERIFI
    - Fetches Mathlib's official precompiled `.olean` cache (`lake exe cache get`) for fast native execution (use `--no-mathlib-cache` to compile Mathlib from scratch).
 5. **Proof Verification (`lake build Main`) with Progress Bar & ETA**
    - Compiles `Main` (the complete transitive dependency closure of all 5 RH & GRH theorems in `src/Main.lean`), or all 11 targets with `--all-targets`.
-   - Parses Lake's `[done/total]` job counters in real time to render a flicker-free progress bar (`█░`), module throughput (`jobs/s`), elapsed time, and a smoothed EWMA ETA that separates instant cache hits from freshly compiled modules.
+   - Indexes the exact transitive local module closure (cached in `work/src/.main-modules.json`) and counts already-built `.trace` outputs up front so the progress bar (`█░`), throughput (`mods/min` or `mods/s`), and rolling-window ETA reflect true remaining modules rather than Lake's lazy job queue.
+   - Automatically prunes ephemeral `.lake/build/ir/**/*.setup.json` files once each module finishes compiling (saving hundreds of GiB of disk space across 175k+ modules) and backs up prior `lake-build.log` files with a dated suffix on restart.
    - Fails immediately if `lake build` returns non-zero or emits any `declaration uses 'sorry'` warning.
 6. **Independent Statement & Axiom Soundness Audit (`scripts/audit_axioms.lean`)**
    - Runs an external Lean file (`lake env lean`) that imports `Mathlib` and `Main` and asserts exact definitional type matches against Mathlib's canonical `_root_.RiemannHypothesis`, `_root_.riemannZeta`, and `_root_.DirichletCharacter.LFunction` definitions for all 5 theorems:
@@ -59,9 +60,9 @@ The script runs **7 sequential verification gates** and prints a final **`VERIFI
 
 Compiling 175,000+ Lean 4 modules with Mathlib is compute- and memory-intensive. By default, `./verify.sh` is designed to keep your machine responsive:
 
-- **CPU priority**: Runs all build, decompression, and verification steps under `nice -n 19` (configurable via `--nice N`).
-- **I/O priority**: Uses `ionice -c 3` (idle I/O class, automatically falling back to `ionice -c 2 -n 7` or none if restricted by the kernel/container).
-- **Memory-aware parallelism**: Automatically sets `LEAN_NUM_THREADS` to `min(max(1, cores - 1), max(1, floor(RAM_GiB / 3.5)))` so Lean workers do not starve interactive tasks or trigger the OOM killer (override with `--jobs N`).
+- **CPU priority**: Runs all build, decompression, and verification steps under `nice -n 5` by default (configurable via `--nice N`; use `--nice 19` for lowest background priority).
+- **I/O priority**: Uses `ionice -c 2 -n 7` (`best-effort`, automatically falling back to none if restricted by the kernel/container; use `--ionice idle` for idle class 3).
+- **Physical-core & RAM-aware parallelism**: Automatically sets `LEAN_NUM_THREADS` to `min(physical_cores, max(1, floor(RAM_avail_GiB / 4.0)))` to avoid Hyper-Threading L3 cache contention and swap thrashing (override with `--jobs N`).
 - **Ubuntu 20.04 file descriptor limit**: Automatically raises `ulimit -n` (soft limit) toward `65536` (capped at hard limit) so Ubuntu 20.04's default `1024` limit does not cause `EMFILE` errors.
 
 ### Recommended Machine Specs
@@ -82,8 +83,8 @@ Compiling 175,000+ Lean 4 modules with Mathlib is compute- and memory-intensive.
   --work-dir DIR            Working directory for downloads, source, logs, reports (default: ./work)
   --jobs N, -j N            Concurrent Lean worker threads (LEAN_NUM_THREADS); default auto-tuned
   --download-jobs N         Parallel archive download connections (default: 4)
-  --nice N                  CPU nice level 0..19 (default: 19)
-  --ionice MODE             I/O priority: auto | idle | best-effort | off (default: auto)
+  --nice N                  CPU nice level 0..19 (default: 5)
+  --ionice MODE             I/O priority: auto | best-effort | idle | off (default: best-effort)
   --all-targets             Build all 11 lakefile.toml targets instead of only Main
   --no-mathlib-cache        Compile Mathlib from source instead of fetching prebuilt .oleans
   --require-mathlib-cache   Fail if Mathlib cache download fails (no source-build fallback)

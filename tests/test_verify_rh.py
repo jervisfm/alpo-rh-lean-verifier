@@ -164,6 +164,21 @@ class TestResourceHelpers(unittest.TestCase):
         self.assertEqual(v.compute_nice_default_jobs(4, 32 * 1024**3), 3)
         self.assertEqual(v.compute_nice_default_jobs(16, 8 * 1024**3), 2)
         self.assertEqual(v.compute_nice_default_jobs(16, 64 * 1024**3), 15)
+        # Physical core + available RAM mode (e.g. 4c/8t with 62 GiB total, 26 GiB avail -> 4)
+        self.assertEqual(
+            v.compute_nice_default_jobs(8, 62 * 1024**3, physical_cores=4, ram_avail_bytes=26 * 1024**3),
+            4,
+        )
+        # Low available RAM caps workers below physical cores to prevent swap thrashing
+        self.assertEqual(
+            v.compute_nice_default_jobs(8, 62 * 1024**3, physical_cores=4, ram_avail_bytes=12 * 1024**3),
+            3,
+        )
+
+    def test_cli_defaults_for_nice_and_ionice(self) -> None:
+        args = v.build_arg_parser().parse_args([])
+        self.assertEqual(args.nice, 5)
+        self.assertEqual(args.ionice, "best-effort")
 
     def test_build_nice_cmd(self) -> None:
         cmd = v.build_nice_cmd(["lake", "build"], nice_level=19, ionice_prefix=["/usr/bin/ionice", "-c", "3"])

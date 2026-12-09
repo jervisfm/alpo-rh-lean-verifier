@@ -26,7 +26,7 @@ for arg in "$@"; do
 done
 
 NO_APT=0
-NICE_LEVEL=19
+NICE_LEVEL=5
 args=("$@")
 for ((i=0; i<${#args[@]}; i++)); do
   case "${args[$i]}" in

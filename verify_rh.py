@@ -470,8 +470,38 @@ class Spinner:
 # System Resource & Nice/Ionice Helpers
 # ---------------------------------------------------------------------------
 
+def detect_physical_cores() -> int:
+    """
+    Detect physical CPU core count from `/proc/cpuinfo` (unique physical_id, core_id pairs),
+    falling back to `os.cpu_count()` when topology fields are unavailable (e.g. VMs/ARM).
+    """
+    pairs: Set[Tuple[str, str]] = set()
+    phys: Optional[str] = None
+    core: Optional[str] = None
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    if phys is not None and core is not None:
+                        pairs.add((phys, core))
+                    phys = None
+                    core = None
+                elif line.startswith("physical id"):
+                    phys = line.split(":", 1)[1].strip()
+                elif line.startswith("core id"):
+                    core = line.split(":", 1)[1].strip()
+        if phys is not None and core is not None:
+            pairs.add((phys, core))
+    except OSError:
+        pass
+    if pairs:
+        return len(pairs)
+    return os.cpu_count() or 1
+
+
 def detect_system_resources(work_dir: Path) -> Dict[str, object]:
     cpus = os.cpu_count() or 1
+    physical_cores = detect_physical_cores()
 
     ram_total_bytes = 0
     ram_avail_bytes = 0
@@ -503,19 +533,38 @@ def detect_system_resources(work_dir: Path) -> Dict[str, object]:
     return {
         "os": os_pretty,
         "cpus": cpus,
+        "physical_cores": physical_cores,
         "ram_total_bytes": ram_total_bytes,
         "ram_avail_bytes": ram_avail_bytes,
         "disk_free_bytes": disk_free_bytes,
     }
 
 
-def compute_nice_default_jobs(cpus: int, ram_total_bytes: int) -> int:
+def compute_nice_default_jobs(
+    cpus: int,
+    ram_total_bytes: int,
+    physical_cores: Optional[int] = None,
+    ram_avail_bytes: Optional[int] = None,
+) -> int:
     """
-    Pick a resource-friendly default LEAN_NUM_THREADS:
-    - Always leave at least 1 CPU core free when cpus > 1.
-    - Budget ~3.5 GiB of RAM per concurrent Lean worker to avoid OOM kills.
+    Pick an efficient, swap-safe default LEAN_NUM_THREADS:
+    - When `physical_cores` is known, match physical core count (avoids
+      Hyper-Threading L3 cache thrashing on heavy Lean 4 elaboration); otherwise
+      leave 1 logical CPU free when `cpus > 1`.
+    - Budget ~3.5 GiB of RAM (or ~4.0 GiB of currently available RAM when known)
+      per concurrent Lean worker to prevent OOM kills and HDD swap thrashing.
     """
-    cpu_cap = max(1, cpus - 1) if cpus > 1 else 1
+    if physical_cores is not None and physical_cores > 0:
+        cpu_cap = max(1, min(int(physical_cores), max(1, cpus)))
+    else:
+        cpu_cap = max(1, cpus - 1) if cpus > 1 else 1
+
+    if ram_avail_bytes is not None and ram_avail_bytes > 0:
+        eff_bytes = min(ram_avail_bytes, ram_total_bytes) if ram_total_bytes > 0 else ram_avail_bytes
+        ram_gib = eff_bytes / (1024 ** 3)
+        ram_cap = max(1, int(ram_gib // 4.0))
+        return max(1, min(cpu_cap, ram_cap))
+
     if ram_total_bytes > 0:
         ram_gib = ram_total_bytes / (1024 ** 3)
         ram_cap = max(1, int(ram_gib // 3.5))
@@ -523,10 +572,11 @@ def compute_nice_default_jobs(cpus: int, ram_total_bytes: int) -> int:
     return cpu_cap
 
 
-def probe_ionice_prefix(mode: str = "auto") -> List[str]:
+def probe_ionice_prefix(mode: str = "best-effort") -> List[str]:
     """
     Determine a working ionice command prefix.
-    mode='idle' tries -c 3; mode='auto' tries -c 3 then -c 2 -n 7; mode='off' disables.
+    mode='best-effort' tries -c 2 -n 7; mode='auto' tries -c 2 -n 7 then -c 3;
+    mode='idle' tries -c 3; mode='off' disables.
     """
     if mode == "off":
         return []
@@ -535,10 +585,10 @@ def probe_ionice_prefix(mode: str = "auto") -> List[str]:
         return []
 
     candidates: List[List[str]] = []
-    if mode in ("auto", "idle"):
-        candidates.append([ionice_bin, "-c", "3"])
     if mode in ("auto", "best-effort"):
         candidates.append([ionice_bin, "-c", "2", "-n", "7"])
+    if mode in ("auto", "idle"):
+        candidates.append([ionice_bin, "-c", "3"])
 
     for prefix in candidates:
         try:
@@ -557,7 +607,7 @@ def probe_ionice_prefix(mode: str = "auto") -> List[str]:
 
 def build_nice_cmd(
     cmd: Sequence[str],
-    nice_level: int = 19,
+    nice_level: int = 5,
     ionice_prefix: Optional[Sequence[str]] = None,
 ) -> List[str]:
     prefix: List[str] = []
@@ -1924,14 +1974,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--nice",
         type=int,
-        default=19,
-        help="CPU nice level 0..19 for all verification subprocesses (default: 19, nicest).",
+        default=5,
+        help="CPU nice level 0..19 for all verification subprocesses (default: 5).",
     )
     p.add_argument(
         "--ionice",
-        choices=["auto", "idle", "best-effort", "off"],
-        default="auto",
-        help="I/O scheduling priority class (default: auto -> idle class 3, fallback best-effort 7).",
+        choices=["auto", "best-effort", "idle", "off"],
+        default="best-effort",
+        help="I/O scheduling priority class (default: best-effort -> class 2 prio 7).",
     )
     p.add_argument(
         "--all-targets",
@@ -1997,17 +2047,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     jobs = (
         max(1, int(args.jobs))
         if args.jobs is not None
-        else compute_nice_default_jobs(int(sys_info["cpus"]), int(sys_info["ram_total_bytes"]))
+        else compute_nice_default_jobs(
+            int(sys_info["cpus"]),
+            int(sys_info["ram_total_bytes"]),
+            physical_cores=int(sys_info["physical_cores"]),
+            ram_avail_bytes=int(sys_info["ram_avail_bytes"]),
+        )
     )
 
     ram_gib = int(sys_info["ram_total_bytes"]) / (1024 ** 3) if sys_info["ram_total_bytes"] else 0.0
+    ram_avail_gib = int(sys_info["ram_avail_bytes"]) / (1024 ** 3) if sys_info["ram_avail_bytes"] else 0.0
     disk_gib = int(sys_info["disk_free_bytes"]) / (1024 ** 3)
 
     print("=" * 74)
     print("  Automated Lean 4 Verifier — https://alpo.ge/remark.pdf (RH & GRH)")
     print("=" * 74)
     print(f"  Host OS        : {sys_info['os']}")
-    print(f"  CPU / RAM      : {sys_info['cpus']} cores / {ram_gib:.1f} GiB RAM")
+    print(
+        f"  CPU / RAM      : {sys_info['physical_cores']} physical cores ({sys_info['cpus']} threads) / "
+        f"{ram_gib:.1f} GiB RAM ({ram_avail_gib:.1f} GiB avail)"
+    )
     print(f"  Free disk      : {disk_gib:.1f} GiB at {work_dir}")
     print(f"  Resource mode  : nice={nice_level}, ionice={' '.join(ionice_prefix) or 'none'}, LEAN_NUM_THREADS={jobs}, ulimit -n={soft_nofile}")
     print("=" * 74)
