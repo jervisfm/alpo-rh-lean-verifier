@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,14 +56,22 @@ class TestLakeLineParser(unittest.TestCase):
         self.assertEqual(parsed["done"], 1234)
         self.assertEqual(parsed["total"], 175187)
         self.assertTrue(parsed["is_compiled"])
+        self.assertEqual(parsed["built_module"], "Main")
         self.assertFalse(parsed["is_cache_hit"])
         self.assertFalse(parsed["is_error"])
+
+        nested = v.parse_lake_line("⚠ [72376/72399] Built Development.Foo.Bar (75s)")
+        self.assertEqual(nested["built_module"], "Development.Foo.Bar")
+
+        non_mod = v.parse_lake_line("✔ [10/20] Built Main:c (1.0s)")
+        self.assertIsNone(non_mod["built_module"])
 
     def test_replayed_cache_line(self) -> None:
         parsed = v.parse_lake_line("✔ [42/175187] Replayed Mathlib.Data.Nat.Basic")
         self.assertEqual(parsed["done"], 42)
         self.assertTrue(parsed["is_cache_hit"])
         self.assertFalse(parsed["is_compiled"])
+        self.assertIsNone(parsed["built_module"])
 
     def test_sorry_and_error_detection(self) -> None:
         w = v.parse_lake_line("warning: Main.lean:4:8: declaration uses 'sorry'")
@@ -169,6 +178,102 @@ class TestResourceHelpers(unittest.TestCase):
         for name in v.PART_NAMES:
             self.assertIn(name, checksums)
             self.assertEqual(len(checksums[name]), 64)
+
+
+class TestSetupJsonPruningAndLogBackup(unittest.TestCase):
+    def test_prune_module_setup_json_respects_trace_and_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lean_dir = Path(tmp)
+            setup = lean_dir / ".lake/build/ir/Foo/Bar.setup.json"
+            trace = lean_dir / ".lake/build/lib/lean/Foo/Bar.trace"
+            setup.parent.mkdir(parents=True)
+            trace.parent.mkdir(parents=True)
+            setup.write_bytes(b"x" * 1234)
+
+            # No trace yet -> must NOT delete
+            deleted, freed = v.prune_module_setup_json(lean_dir, "Foo.Bar")
+            self.assertFalse(deleted)
+            self.assertEqual(freed, 0)
+            self.assertTrue(setup.exists())
+
+            # Trace older than setup (rebuild in flight) -> must NOT delete
+            trace.write_text("{}", encoding="utf-8")
+            os.utime(trace, (1000, 1000))
+            os.utime(setup, (2000, 2000))
+            deleted, freed = v.prune_module_setup_json(lean_dir, "Foo.Bar")
+            self.assertFalse(deleted)
+            self.assertTrue(setup.exists())
+
+            # Trace newer than setup -> delete and report freed bytes
+            os.utime(trace, (3000, 3000))
+            deleted, freed = v.prune_module_setup_json(lean_dir, "Foo.Bar")
+            self.assertTrue(deleted)
+            self.assertEqual(freed, 1234)
+            self.assertFalse(setup.exists())
+            self.assertTrue(trace.exists())
+
+    def test_prune_setup_json_tree_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lean_dir = Path(tmp)
+            ir_dir = lean_dir / ".lake/build/ir"
+            lib_dir = lean_dir / ".lake/build/lib/lean"
+            (ir_dir / "A").mkdir(parents=True)
+            (lib_dir / "A").mkdir(parents=True)
+
+            s_done = ir_dir / "A/Done.setup.json"
+            t_done = lib_dir / "A/Done.trace"
+            s_pending = ir_dir / "A/Pending.setup.json"
+            c_keep = ir_dir / "A/Done.c"
+
+            s_done.write_bytes(b"a" * 100)
+            os.utime(s_done, (1000, 1000))
+            t_done.write_text("{}", encoding="utf-8")
+            os.utime(t_done, (2000, 2000))
+            s_pending.write_bytes(b"b" * 200)
+            c_keep.write_text("/* c */", encoding="utf-8")
+
+            # require_trace=True deletes only Done.setup.json
+            count, freed = v.prune_setup_json_tree(lean_dir, require_trace=True)
+            self.assertEqual(count, 1)
+            self.assertEqual(freed, 100)
+            self.assertFalse(s_done.exists())
+            self.assertTrue(s_pending.exists())
+            self.assertTrue(c_keep.exists())
+
+            # require_trace=False cleans up leftover Pending.setup.json too, never touching .c
+            count, freed = v.prune_setup_json_tree(lean_dir, require_trace=False)
+            self.assertEqual(count, 1)
+            self.assertEqual(freed, 200)
+            self.assertFalse(s_pending.exists())
+            self.assertTrue(c_keep.exists())
+
+    def test_backup_existing_log_uses_dated_suffix_and_avoids_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "lake-build.log"
+            self.assertIsNone(v.backup_existing_log(log))
+
+            log.write_text("", encoding="utf-8")
+            self.assertIsNone(v.backup_existing_log(log))
+
+            log.write_text("first run\n", encoding="utf-8")
+            ts = 1796294077  # 2026-12-03
+            os.utime(log, (ts, ts))
+            first_backup = v.backup_existing_log(log)
+            self.assertIsNotNone(first_backup)
+            assert first_backup is not None
+            self.assertTrue(first_backup.name.startswith("lake-build-2026-12-03"))
+            self.assertEqual(first_backup.read_text(encoding="utf-8"), "first run\n")
+            self.assertFalse(log.exists())
+
+            # Second backup on same date gets timestamp suffix instead of overwriting
+            log.write_text("second run\n", encoding="utf-8")
+            os.utime(log, (ts, ts))
+            second_backup = v.backup_existing_log(log)
+            self.assertIsNotNone(second_backup)
+            assert second_backup is not None
+            self.assertNotEqual(second_backup, first_backup)
+            self.assertEqual(first_backup.read_text(encoding="utf-8"), "first run\n")
+            self.assertEqual(second_backup.read_text(encoding="utf-8"), "second run\n")
 
 
 if __name__ == "__main__":

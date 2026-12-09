@@ -70,6 +70,7 @@ FORBIDDEN_PREBUILT_EXTS: Set[str] = {
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 LAKE_PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]\s*(.*)")
+LAKE_BUILT_MODULE_RE = re.compile(r"^Built\s+([A-Za-z0-9_.]+)(?:\s|$)")
 CACHE_PROGRESS_RE = re.compile(
     r"(?:Downloading|Downloaded|Decompressing|Decompressed|Fetched|Unpacking)[^\d]*(\d+)\s*/\s*(\d+)",
     re.IGNORECASE,
@@ -582,6 +583,14 @@ def parse_lake_line(raw_line: str) -> Dict[str, object]:
         or body.startswith("Restored ")
     )
     is_compiled = body.startswith("Built ")
+    built_module: Optional[str] = None
+    if is_compiled:
+        m_mod = LAKE_BUILT_MODULE_RE.match(body)
+        if m_mod:
+            candidate = m_mod.group(1)
+            parts = candidate.split(".")
+            if parts and all(part and part != ".." for part in parts):
+                built_module = candidate
 
     return {
         "done": done,
@@ -592,7 +601,119 @@ def parse_lake_line(raw_line: str) -> Dict[str, object]:
         "is_sorry_warning": is_sorry_warning,
         "is_cache_hit": is_cache_hit,
         "is_compiled": is_compiled,
+        "built_module": built_module,
     }
+
+
+def prune_module_setup_json(lean_dir: Path, module_name: str) -> Tuple[bool, int]:
+    """
+    Delete the ephemeral `.lake/build/ir/<Module>.setup.json` file once Lake has
+    written the corresponding `.trace` file.
+
+    Lake generates one ~7-8 MiB `.setup.json` per module purely as an input to
+    `lean --setup`; it is not part of Lake's trace outputs and is not needed for
+    incremental builds. Checking `trace.mtime_ns >= setup.mtime_ns` guarantees
+    we never remove a `.setup.json` that an active `lean` worker is still reading.
+    """
+    parts = module_name.split(".")
+    if not parts or any(not p or p in (".", "..") for p in parts):
+        return False, 0
+
+    rel = Path(*parts)
+    setup_path = lean_dir / ".lake" / "build" / "ir" / rel.parent / f"{rel.name}.setup.json"
+    trace_path = lean_dir / ".lake" / "build" / "lib" / "lean" / rel.parent / f"{rel.name}.trace"
+
+    try:
+        setup_st = setup_path.stat()
+        trace_st = trace_path.stat()
+    except OSError:
+        return False, 0
+
+    if trace_st.st_mtime_ns < setup_st.st_mtime_ns:
+        return False, 0
+
+    try:
+        setup_path.unlink()
+        return True, setup_st.st_size
+    except OSError:
+        return False, 0
+
+
+def prune_setup_json_tree(
+    lean_dir: Path,
+    require_trace: bool = True,
+) -> Tuple[int, int]:
+    """
+    Sweep `.lake/build/ir` for ephemeral `*.setup.json` files and remove them.
+
+    - When `require_trace=True` (safe during/after a build), only removes files
+      whose corresponding `.trace` exists with `trace.mtime_ns >= setup.mtime_ns`.
+    - When `require_trace=False` (only when no `lake`/`lean` process is running),
+      removes all leftover `*.setup.json` files (e.g. after a crash).
+    """
+    ir_dir = lean_dir / ".lake" / "build" / "ir"
+    lib_dir = lean_dir / ".lake" / "build" / "lib" / "lean"
+    if not ir_dir.is_dir():
+        return 0, 0
+
+    deleted = 0
+    freed_bytes = 0
+    suffix = ".setup.json"
+    for root, _, files in os.walk(str(ir_dir)):
+        for fname in files:
+            if not fname.endswith(suffix):
+                continue
+            setup_path = Path(root) / fname
+            try:
+                setup_st = setup_path.stat()
+            except OSError:
+                continue
+
+            if require_trace:
+                rel_dir = Path(root).relative_to(ir_dir)
+                trace_path = lib_dir / rel_dir / f"{fname[:-len(suffix)]}.trace"
+                try:
+                    trace_st = trace_path.stat()
+                except OSError:
+                    continue
+                if trace_st.st_mtime_ns < setup_st.st_mtime_ns:
+                    continue
+
+            try:
+                setup_path.unlink()
+                deleted += 1
+                freed_bytes += setup_st.st_size
+            except OSError:
+                continue
+
+    return deleted, freed_bytes
+
+
+def backup_existing_log(log_path: Path) -> Optional[Path]:
+    """
+    If `log_path` already exists and is non-empty, rename it with a dated suffix
+    derived from its modification time so prior run logs are preserved.
+    """
+    try:
+        st = log_path.stat()
+    except OSError:
+        return None
+    if not log_path.is_file() or st.st_size == 0:
+        return None
+
+    mtime_dt = datetime.fromtimestamp(st.st_mtime)
+    date_tag = mtime_dt.strftime("%Y-%m-%d")
+    candidate = log_path.with_name(f"{log_path.stem}-{date_tag}{log_path.suffix}")
+    if candidate.exists():
+        ts_tag = mtime_dt.strftime("%Y-%m-%d_%H%M%S")
+        candidate = log_path.with_name(f"{log_path.stem}-{ts_tag}{log_path.suffix}")
+        counter = 1
+        while candidate.exists():
+            candidate = log_path.with_name(f"{log_path.stem}-{ts_tag}-{counter}{log_path.suffix}")
+            counter += 1
+
+    log_path.rename(candidate)
+    return candidate
 
 
 def parse_print_axioms(
@@ -1130,6 +1251,17 @@ def stage_lake_build(
         ionice_prefix,
     )
     build_log = logs_dir / "lake-build.log"
+    backed_up_log = backup_existing_log(build_log)
+    if backed_up_log is not None:
+        print(f"[Stage 5/7] Backed up previous build log to {backed_up_log.name}")
+
+    pruned_setup_count, pruned_setup_bytes = prune_setup_json_tree(lean_dir, require_trace=False)
+    if pruned_setup_count > 0:
+        print(
+            f"[Stage 5/7] Pruned {pruned_setup_count:,} leftover .setup.json file(s) "
+            f"({format_bytes(pruned_setup_bytes)} freed)."
+        )
+
     print(f"[Stage 5/7] Compiling {target_desc} with LEAN_NUM_THREADS={jobs}, nice={nice_level} ...")
 
     bar: Optional[ProgressBar] = None
@@ -1167,6 +1299,13 @@ def stage_lake_build(
                     sorry_warnings.append(str(parsed["raw"]))
                 if parsed["is_error"] and len(error_lines) < 50:
                     error_lines.append(str(parsed["raw"]))
+
+                built_module = parsed["built_module"]
+                if isinstance(built_module, str):
+                    deleted, freed = prune_module_setup_json(lean_dir, built_module)
+                    if deleted:
+                        pruned_setup_count += 1
+                        pruned_setup_bytes += freed
 
                 done = parsed["done"]
                 total = parsed["total"]
@@ -1209,6 +1348,10 @@ def stage_lake_build(
             proc.wait(timeout=5)
             raise
 
+    post_pruned, post_freed = prune_setup_json_tree(lean_dir, require_trace=True)
+    pruned_setup_count += post_pruned
+    pruned_setup_bytes += post_freed
+
     elapsed = time.monotonic() - start_t
     if bar is not None:
         if rc == 0 and total_jobs > 0:
@@ -1223,6 +1366,8 @@ def stage_lake_build(
         "completed_jobs": max_done,
         "compiled_this_run": compiled_count,
         "cached_hits": cached_count,
+        "setup_json_pruned": pruned_setup_count,
+        "setup_json_freed_bytes": pruned_setup_bytes,
         "sorry_warnings": len(sorry_warnings),
         "elapsed_seconds": round(elapsed, 2),
         "log_file": str(build_log),
